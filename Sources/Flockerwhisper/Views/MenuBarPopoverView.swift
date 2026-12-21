@@ -133,7 +133,7 @@ struct MenuBarPopoverView: View {
 
                 Text(
                     searchQuery.isEmpty
-                        ? "Press ⌥ Space anywhere to dictate.\nYour text is copied to the clipboard automatically."
+                        ? "Press ⌥ Space anywhere to dictate.\nInserts inline into Flock, or copies to your clipboard in other apps."
                         : "Try a different search term."
                 )
                 .font(.system(size: 12))
@@ -265,6 +265,11 @@ struct MenuBarPopoverView: View {
                 }
 
                 Divider()
+
+                Toggle("Insert Inline into Flock", isOn: Binding(
+                    get: { controller.insertInlineIntoFlock },
+                    set: { controller.setInsertInlineIntoFlock($0) }
+                ))
 
                 Toggle("Launch at Login", isOn: Binding(
                     get: { controller.launchAtLogin },
