@@ -5,6 +5,7 @@ public enum OverlayPhase: Equatable, Sendable {
     case recording(startedAt: Date)
     case downloadingModel(progress: Double, statusText: String)
     case transcribing(progress: Double, statusText: String)
+    case inserted(preview: String)
     case copied(preview: String)
     case error(message: String, showMicrophoneSettings: Bool)
 

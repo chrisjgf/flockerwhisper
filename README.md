@@ -6,7 +6,7 @@ A lightweight, fully local macOS menu bar Whisper client powered by Apple Silico
 
 - **Global hotkey (`⌥ Space`)**: Press Option + Space anywhere on macOS to open the dark floating HUD in the center of your active screen and start recording immediately. No Accessibility or Input Monitoring permission required.
 - **Live dot waveform**: Quiet audio renders as a crisp row of dots that rise into vertical bars as you speak. Click the top-right collapse arrows to toggle compact pill mode.
-- **Fast local transcription**: Press `⌥ Space` again to stop. A progress bar analyses and converts your speech locally on Apple Silicon (Neural Engine / GPU), copies the transcript to your clipboard, flashes confirmation, and closes automatically. Press `esc` at any time to cancel.
+- **Fast local transcription**: Press `⌥ Space` again to stop. A progress bar analyses and converts your speech locally on Apple Silicon (Neural Engine / GPU). When Flock is focused, Flockerwhisper signals Flock over `~/.config/flock/control.sock` to hold Return/Enter while recording and transcribing, then inserts the transcript inline at the cursor without touching your clipboard or auto-submitting. In all other apps (or if inline delivery is unavailable), it copies the transcript to your clipboard, flashes confirmation, and closes automatically. Press `esc` at any time to cancel.
 - **Menu bar transcript history**: Click the waveform icon in the macOS menu bar to search past transcripts, click any item to copy it back to your clipboard, switch local Whisper models, or toggle Launch at Login.
 
 ## Privacy

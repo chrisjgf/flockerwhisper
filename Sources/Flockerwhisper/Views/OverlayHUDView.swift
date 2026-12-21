@@ -78,6 +78,11 @@ struct OverlayHUDView: View {
             case .downloadingModel(let progress, _), .transcribing(let progress, _):
                 progressTrack(progress: progress)
                     .frame(width: 150)
+            case .inserted:
+                Text("Inserted into Flock")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 150, alignment: .leading)
             case .copied:
                 Text("Copied to clipboard")
                     .font(.system(size: 13.5, weight: .medium))
@@ -158,6 +163,30 @@ struct OverlayHUDView: View {
                 }
 
                 progressTrack(progress: progress)
+            }
+
+        case .inserted(let preview):
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.32, green: 0.85, blue: 0.52))
+                    Text("Inserted into Flock")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                    Spacer()
+                }
+
+                if !preview.isEmpty {
+                    Text(preview)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.white.opacity(0.56))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                progressTrack(progress: 1.0, tint: Color(red: 0.32, green: 0.85, blue: 0.52))
             }
 
         case .copied(let preview):
@@ -303,7 +332,7 @@ struct OverlayHUDView: View {
                 .controlSize(.small)
                 .scaleEffect(0.8)
                 .tint(.white.opacity(0.7))
-        case .copied:
+        case .inserted, .copied:
             Image(systemName: "checkmark")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Color(red: 0.32, green: 0.85, blue: 0.52))
@@ -326,7 +355,7 @@ struct OverlayHUDView: View {
             return "Downloading model"
         case .transcribing:
             return "Converting speech"
-        case .copied:
+        case .inserted, .copied:
             return "Voice to text"
         case .error:
             return "Voice to text"

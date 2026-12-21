@@ -8,12 +8,14 @@ import ServiceManagement
 @Observable
 final class AppController {
     private static let selectedModelDefaultsKey = "Flockerwhisper.selectedModelVariant"
+    private static let insertInlineIntoFlockDefaultsKey = "Flockerwhisper.insertInlineIntoFlock"
 
     let transcriptStore: TranscriptStore
     private let audioService: AudioCaptureService
     private let whisperEngine: WhisperEngine
     private let hotKeyManager: GlobalHotKeyManager
     private let panelController: OverlayPanelController
+    private let flockControl: FlockControlClient
 
     var phase: OverlayPhase = .hidden
     var modelStatus: ModelEngineStatus = .idle
@@ -21,24 +23,30 @@ final class AppController {
     var isCompactHUD = false
     var selectedModel: WhisperModelOption
     var launchAtLogin: Bool = false
+    var insertInlineIntoFlock: Bool = true
 
     private var transcriptionTask: Task<Void, Never>?
     private var progressAnimationTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
+    private var sessionTargetsFlock: Bool = false
+    private var flockGuardActive: Bool = false
+    nonisolated(unsafe) private var willTerminateObserver: NSObjectProtocol?
 
     init(
         transcriptStore: TranscriptStore? = nil,
         audioService: AudioCaptureService = AudioCaptureService(barCount: 64),
         whisperEngine: WhisperEngine = WhisperEngine(),
         hotKeyManager: GlobalHotKeyManager? = nil,
-        panelController: OverlayPanelController? = nil
+        panelController: OverlayPanelController? = nil,
+        flockControl: FlockControlClient = FlockControlClient()
     ) {
         self.transcriptStore = transcriptStore ?? TranscriptStore()
         self.audioService = audioService
         self.whisperEngine = whisperEngine
         self.hotKeyManager = hotKeyManager ?? GlobalHotKeyManager()
         self.panelController = panelController ?? OverlayPanelController()
+        self.flockControl = flockControl
 
         if let saved = UserDefaults.standard.string(forKey: Self.selectedModelDefaultsKey),
            let option = WhisperModelOption(rawValue: saved)
@@ -48,10 +56,23 @@ final class AppController {
             self.selectedModel = .defaultOption
         }
 
+        if UserDefaults.standard.object(forKey: Self.insertInlineIntoFlockDefaultsKey) != nil {
+            self.insertInlineIntoFlock = UserDefaults.standard.bool(forKey: Self.insertInlineIntoFlockDefaultsKey)
+        } else {
+            self.insertInlineIntoFlock = true
+        }
+
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
 
         setupHotKeys()
+        setupTerminationObserver()
         preloadSelectedModel()
+    }
+
+    deinit {
+        if let willTerminateObserver {
+            NotificationCenter.default.removeObserver(willTerminateObserver)
+        }
     }
 
     var menuBarIconName: String {
@@ -92,9 +113,24 @@ final class AppController {
         }
     }
 
+    func setInsertInlineIntoFlock(_ enabled: Bool) {
+        insertInlineIntoFlock = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.insertInlineIntoFlockDefaultsKey)
+        if !enabled {
+            releaseFlockDictationGuardIfNeeded(state: .idle)
+        }
+    }
+
+    func handleApplicationWillTerminate() {
+        if flockGuardActive {
+            flockGuardActive = false
+            flockControl.setDictationStatusSync(.cancelled)
+        }
+    }
+
     func toggleFromHotKey() {
         switch phase {
-        case .hidden, .copied, .error:
+        case .hidden, .copied, .inserted, .error:
             startRecordingFlow()
         case .recording:
             stopAndTranscribe()
@@ -111,11 +147,18 @@ final class AppController {
         transcriptionTask = nil
         progressAnimationTask?.cancel()
         progressAnimationTask = nil
+        releaseFlockDictationGuardIfNeeded(state: .idle)
+
+        let targetFlock = insertInlineIntoFlock
+            && FlockControlClient.isFlockFrontmostApp()
+            && flockControl.isSocketAvailable()
+        sessionTargetsFlock = targetFlock
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             let granted = await AudioCaptureService.requestPermission()
             guard granted else {
+                self.sessionTargetsFlock = false
                 self.showHUD(phase: .error(
                     message: AudioCaptureError.permissionDenied.localizedDescription,
                     showMicrophoneSettings: true
@@ -133,7 +176,11 @@ final class AppController {
                         self.waveformLevels = levels
                     }
                 }
+                if self.sessionTargetsFlock {
+                    self.notifyFlockDictationStatus(.recording, message: "Recording voice…")
+                }
             } catch {
+                self.sessionTargetsFlock = false
                 self.showHUD(phase: .error(
                     message: error.localizedDescription,
                     showMicrophoneSettings: false
@@ -149,11 +196,17 @@ final class AppController {
         waveformLevels = Array(repeating: 0, count: 64)
 
         guard samples.count > 1600 else {
+            releaseFlockDictationGuardIfNeeded(state: .idle)
             hideHUD()
             return
         }
 
         let variant = selectedModel.rawValue
+        let shouldDeliverToFlock = sessionTargetsFlock && insertInlineIntoFlock
+        if shouldDeliverToFlock {
+            notifyFlockDictationStatus(.transcribing, message: "Transcribing voice…")
+        }
+
         showHUD(phase: .transcribing(progress: 0.08, statusText: "Analysing audio…"))
         startSmoothProgressTicker()
 
@@ -186,21 +239,45 @@ final class AppController {
                 self.progressAnimationTask?.cancel()
                 self.progressAnimationTask = nil
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    self.releaseFlockDictationGuardIfNeeded(state: .cancelled)
+                    return
+                }
 
                 if text.isEmpty {
+                    self.releaseFlockDictationGuardIfNeeded(state: .idle)
                     self.hideHUD()
                     return
                 }
 
-                self.transcriptStore.copyToClipboard(text)
                 self.transcriptStore.add(
                     text: text,
                     durationSeconds: duration,
                     modelVariant: variant
                 )
 
-                self.phase = .copied(preview: text)
+                var deliveredInline = false
+                if shouldDeliverToFlock {
+                    do {
+                        _ = try await self.flockControl.deliverInlineText(text)
+                        deliveredInline = true
+                        self.flockGuardActive = false
+                        self.sessionTargetsFlock = false
+                    } catch {
+                        // Fall back cleanly to clipboard if Flock closed or is an older build.
+                        self.releaseFlockDictationGuardIfNeeded(state: .idle)
+                    }
+                } else {
+                    self.releaseFlockDictationGuardIfNeeded(state: .idle)
+                }
+
+                if deliveredInline {
+                    self.phase = .inserted(preview: text)
+                } else {
+                    self.transcriptStore.copyToClipboard(text)
+                    self.phase = .copied(preview: text)
+                }
+
                 self.dismissTask?.cancel()
                 self.dismissTask = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(550))
@@ -209,12 +286,15 @@ final class AppController {
                 }
             } catch WhisperEngineError.cancelled {
                 self.progressAnimationTask?.cancel()
+                self.releaseFlockDictationGuardIfNeeded(state: .cancelled)
                 self.hideHUD()
             } catch WhisperEngineError.emptyAudio {
                 self.progressAnimationTask?.cancel()
+                self.releaseFlockDictationGuardIfNeeded(state: .idle)
                 self.hideHUD()
             } catch {
                 self.progressAnimationTask?.cancel()
+                self.releaseFlockDictationGuardIfNeeded(state: .error)
                 guard !Task.isCancelled else { return }
                 self.showHUD(phase: .error(
                     message: error.localizedDescription,
@@ -233,6 +313,7 @@ final class AppController {
         transcriptionTask = nil
         audioService.cancelRecording()
         waveformLevels = Array(repeating: 0, count: 64)
+        releaseFlockDictationGuardIfNeeded(state: .cancelled)
         hideHUD()
     }
 
@@ -244,12 +325,43 @@ final class AppController {
 
     // MARK: - Private Helpers
 
+    private func notifyFlockDictationStatus(_ state: FlockDictationState, message: String? = nil) {
+        flockGuardActive = (state == .recording || state == .transcribing || state == .inserting)
+        let client = flockControl
+        Task {
+            _ = await client.setDictationStatus(state, message: message)
+        }
+    }
+
+    private func releaseFlockDictationGuardIfNeeded(state: FlockDictationState) {
+        let wasActive = flockGuardActive
+        flockGuardActive = false
+        sessionTargetsFlock = false
+        guard wasActive else { return }
+        let client = flockControl
+        Task {
+            _ = await client.setDictationStatus(state)
+        }
+    }
+
     private var currentProcessingProgress: Double {
         switch phase {
         case .downloadingModel(let p, _), .transcribing(let p, _):
             return p
         default:
             return 0
+        }
+    }
+
+    private func setupTerminationObserver() {
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationWillTerminate()
+            }
         }
     }
 
