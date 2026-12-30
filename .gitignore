@@ -1,3 +1,4 @@
+# macOS / Swift
 .build/
 .swiftpm/
 build/
@@ -5,5 +6,11 @@ dist/
 Flockerwhisper.xcodeproj/
 *.xcworkspace/
 .DS_Store
+
+# Linux / Python
 __pycache__/
+*.py[cod]
 .venv/
+venv/
+*.egg-info/
+.pytest_cache/
