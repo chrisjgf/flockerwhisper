@@ -50,3 +50,31 @@ public enum WhisperModelOption: String, CaseIterable, Identifiable, Codable, Sen
         [.tinyEnglish, .baseEnglish, .smallEnglish, .largeV3TurboCompact, .largeV3Turbo]
     }
 }
+
+public enum WhisperLanguageOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case english = "en"
+    case auto = "auto"
+    case spanish = "es"
+    case portuguese = "pt"
+
+    public var id: String { rawValue }
+
+    public var languageCode: String? {
+        self == .auto ? nil : rawValue
+    }
+
+    public var displayName: String {
+        switch self {
+        case .english:
+            return "English (Fast)"
+        case .auto:
+            return "Auto-detect"
+        case .spanish:
+            return "Spanish"
+        case .portuguese:
+            return "Portuguese"
+        }
+    }
+
+    public static let defaultOption: WhisperLanguageOption = .english
+}

@@ -59,13 +59,19 @@ public actor WhisperEngine {
     }
 
     public func transcribe(
-        samples: [Float],
+        samples rawSamples: [Float],
         variant: String,
         lowLatency: Bool = false,
+        language: String? = "en",
         onStatus: @escaping @Sendable (ModelEngineStatus) -> Void,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async throws -> String {
-        guard samples.count > 1600 else { // < 0.1s of 16 kHz audio
+        guard rawSamples.count > 1600 else { // < 0.1s of 16 kHz audio
+            throw WhisperEngineError.emptyAudio
+        }
+
+        let samples = lowLatency ? rawSamples : Self.trimSilence(rawSamples)
+        guard samples.count > 1600 else {
             throw WhisperEngineError.emptyAudio
         }
 
@@ -93,18 +99,20 @@ public actor WhisperEngine {
         }
 
         try Task.checkCancellation()
-        onProgress(0.25, "Analysing speech…")
 
         let audioSeconds = max(1.0, Double(samples.count) / 16_000.0)
-        let expectedWindows = max(1.0, ceil(audioSeconds / 30.0))
+        let expectedChunks = max(1, Int(ceil(audioSeconds / 30.0)))
         let isEnglishOnly = variant.hasSuffix(".en")
+        let effectiveLanguage = isEnglishOnly ? "en" : language
+
+        onProgress(0.06, expectedChunks > 1 ? "Transcribing chunk 1 of \(expectedChunks)…" : "Transcribing speech…")
 
         let decodeOptions: DecodingOptions
         if lowLatency {
             decodeOptions = DecodingOptions(
                 verbose: false,
                 task: .transcribe,
-                language: isEnglishOnly ? "en" : nil,
+                language: effectiveLanguage,
                 temperature: 0.0,
                 temperatureFallbackCount: 0,
                 usePrefillPrompt: !isEnglishOnly,
@@ -124,17 +132,22 @@ public actor WhisperEngine {
             decodeOptions = DecodingOptions(
                 verbose: false,
                 task: .transcribe,
-                language: isEnglishOnly ? "en" : nil,
+                language: effectiveLanguage,
                 temperature: 0.0,
-                temperatureFallbackCount: 2,
+                temperatureFallbackCount: 1,
                 usePrefillPrompt: true,
+                detectLanguage: effectiveLanguage == nil,
                 skipSpecialTokens: true,
                 withoutTimestamps: false,
                 suppressBlank: true,
-                noSpeechThreshold: 0.6
+                noSpeechThreshold: 0.6,
+                concurrentWorkerCount: 4,
+                chunkingStrategy: audioSeconds > 30.0 ? .vad : nil
             )
         }
 
+        let tracker = ChunkProgressTracker(totalChunks: expectedChunks)
+        let whisperProgress = pipeline.progress
         let results: [TranscriptionResult]
         do {
             results = try await pipeline.transcribe(
@@ -144,8 +157,15 @@ public actor WhisperEngine {
                     if Task.isCancelled {
                         return false
                     }
-                    let windowProgress = min(0.92, 0.30 + (Double(progress.windowId + 1) / (expectedWindows + 0.35)) * 0.62)
-                    onProgress(windowProgress, "Converting speech to text…")
+                    let (completed, total, fraction) = tracker.record(
+                        windowId: progress.windowId,
+                        whisperProgress: whisperProgress.fractionCompleted
+                    )
+                    let label = total > 1
+                        ? "Transcribing chunk \(min(completed + 1, total)) of \(total)…"
+                        : "Transcribing speech…"
+                    let mapped = min(0.95, max(0.08, 0.08 + fraction * 0.87))
+                    onProgress(mapped, label)
                     return true
                 }
             )
@@ -159,12 +179,52 @@ public actor WhisperEngine {
         }
 
         try Task.checkCancellation()
-        onProgress(0.96, "Finalising transcript…")
+        onProgress(0.97, "Finalising transcript…")
 
         let joined = results.map(\.text).joined(separator: " ")
         let cleaned = TranscriptTextCleaner.clean(joined)
         onProgress(1.0, "Copied to clipboard")
         return cleaned
+    }
+
+    /// Removes dead silence before the first and after the last speech frame (keeping 200 ms padding)
+    /// so empty lead-in / tail audio never wastes encoder time.
+    public static func trimSilence(_ samples: [Float], threshold: Float = 0.006, padSamples: Int = 3200) -> [Float] {
+        guard samples.count > padSamples * 2 else { return samples }
+        let frame = 400 // 25 ms @ 16 kHz
+        var firstSpeech: Int?
+        var i = 0
+        while i + frame <= samples.count {
+            var sumSq: Float = 0
+            for j in i..<(i + frame) {
+                sumSq += samples[j] * samples[j]
+            }
+            if sqrt(sumSq / Float(frame)) > threshold {
+                firstSpeech = i
+                break
+            }
+            i += frame
+        }
+        guard let startFrame = firstSpeech else { return [] }
+
+        var lastSpeech = samples.count
+        var k = samples.count
+        while k - frame >= startFrame {
+            var sumSq: Float = 0
+            for j in (k - frame)..<k {
+                sumSq += samples[j] * samples[j]
+            }
+            if sqrt(sumSq / Float(frame)) > threshold {
+                lastSpeech = k
+                break
+            }
+            k -= frame
+        }
+
+        let start = max(0, startFrame - padSamples)
+        let end = min(samples.count, lastSpeech + padSamples)
+        if start == 0 && end == samples.count { return samples }
+        return Array(samples[start..<end])
     }
 
     private func ensurePipeline(
@@ -288,5 +348,30 @@ public actor WhisperEngine {
         }
 
         return nil
+    }
+}
+
+/// Tracks real decoded window progress without any fake timer cap.
+private final class ChunkProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let totalChunks: Int
+    private var seenWindows = Set<Int>()
+    private var ticks = 0
+
+    init(totalChunks: Int) {
+        self.totalChunks = max(1, totalChunks)
+    }
+
+    func record(windowId: Int, whisperProgress: Double) -> (completed: Int, total: Int, fraction: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        seenWindows.insert(windowId)
+        ticks += 1
+        let observedTotal = max(totalChunks, windowId + 1)
+        let byWindow = Double(seenWindows.count) / Double(observedTotal + 1)
+        let clampedWhisper = whisperProgress.isFinite ? max(0, min(1, whisperProgress)) : 0
+        let singleWindowRamp = totalChunks == 1 ? min(0.85, Double(ticks) / 28.0) : 0
+        let fraction = max(byWindow, max(clampedWhisper, singleWindowRamp))
+        return (seenWindows.count - 1, observedTotal, min(0.95, fraction))
     }
 }
