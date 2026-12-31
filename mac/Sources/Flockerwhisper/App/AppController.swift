@@ -9,12 +9,14 @@ import ServiceManagement
 final class AppController {
     private static let selectedModelDefaultsKey = "Flockerwhisper.selectedModelVariant"
     private static let selectedControlModelDefaultsKey = "Flockerwhisper.controlModelVariant"
+    private static let selectedLanguageDefaultsKey = "Flockerwhisper.selectedLanguage"
     private static let autoPasteDefaultsKey = "Flockerwhisper.autoPasteEnabled"
 
     let transcriptStore: TranscriptStore
     let controlCoordinator: ControlSessionCoordinator
     private let audioService: AudioCaptureService
     private let whisperEngine: WhisperEngine
+    private let flockControl: FlockControlClient
     private let hotKeyManager: GlobalHotKeyManager
     private let panelController: OverlayPanelController
     private let autoPasteService: AutoPasteService
@@ -27,12 +29,17 @@ final class AppController {
     var isCompactHUD = false
     var selectedModel: WhisperModelOption
     var selectedControlModel: WhisperModelOption
+    var selectedLanguage: WhisperLanguageOption
     var launchAtLogin: Bool = false
     var autoPasteEnabled: Bool = true
     var accessibilityTrusted: Bool = false
 
     private var transcriptionTask: Task<Void, Never>?
-    private var progressAnimationTask: Task<Void, Never>?
+    private var chunkLoopTask: Task<Void, Never>?
+    private var pendingChunkTasks: [Task<String, Error>] = []
+    private var completedChunkCount: Int = 0
+    private var lockedFlockSession: Bool = false
+    private var lockedFlockPaneId: String?
     private var dismissTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
     private var controlPreloadTask: Task<Void, Never>?
@@ -45,6 +52,7 @@ final class AppController {
         controlCoordinator: ControlSessionCoordinator? = nil,
         audioService: AudioCaptureService = AudioCaptureService(barCount: 64),
         whisperEngine: WhisperEngine = WhisperEngine(),
+        flockControl: FlockControlClient = FlockControlClient(),
         hotKeyManager: GlobalHotKeyManager? = nil,
         panelController: OverlayPanelController? = nil,
         autoPasteService: AutoPasteService? = nil
@@ -56,6 +64,7 @@ final class AppController {
         self.controlCoordinator = controlCoordinator ?? ControlSessionCoordinator()
         self.audioService = audioService
         self.whisperEngine = whisperEngine
+        self.flockControl = flockControl
         self.hotKeyManager = hotKeyManager ?? GlobalHotKeyManager()
         self.panelController = panelController ?? OverlayPanelController()
         self.autoPasteService = autoPasteService ?? AutoPasteService()
@@ -74,6 +83,14 @@ final class AppController {
             self.selectedControlModel = controlOption
         } else {
             self.selectedControlModel = .defaultControlOption
+        }
+
+        if let savedLang = UserDefaults.standard.string(forKey: Self.selectedLanguageDefaultsKey),
+           let langOption = WhisperLanguageOption(rawValue: savedLang)
+        {
+            self.selectedLanguage = langOption
+        } else {
+            self.selectedLanguage = .defaultOption
         }
 
         if UserDefaults.standard.object(forKey: Self.autoPasteDefaultsKey) != nil {
@@ -143,6 +160,12 @@ final class AppController {
         preloadControlModel()
     }
 
+    func selectLanguage(_ option: WhisperLanguageOption) {
+        guard option != selectedLanguage else { return }
+        selectedLanguage = option
+        UserDefaults.standard.set(option.rawValue, forKey: Self.selectedLanguageDefaultsKey)
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -195,8 +218,8 @@ final class AppController {
     func switchToControlMode() {
         dismissTask?.cancel()
         dismissTask = nil
-        progressAnimationTask?.cancel()
-        progressAnimationTask = nil
+        resetLiveChunks()
+        releaseFlockLock()
         transcriptionTask?.cancel()
         transcriptionTask = nil
         controlStartTask?.cancel()
@@ -314,8 +337,13 @@ final class AppController {
         dismissTask = nil
         transcriptionTask?.cancel()
         transcriptionTask = nil
-        progressAnimationTask?.cancel()
-        progressAnimationTask = nil
+        resetLiveChunks()
+        releaseFlockLock()
+
+        // Capture the exact Flock chat where dictation started BEFORE presenting the HUD.
+        let frontBundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let startedInFlock = FlockControlClient.isFlockBundleIdentifier(frontBundleId) && flockControl.isAvailable
+        let targetPaneId: String? = startedInFlock ? flockControl.focusedPaneId() : nil
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -328,6 +356,12 @@ final class AppController {
                 return
             }
 
+            if startedInFlock {
+                self.lockedFlockSession = true
+                self.lockedFlockPaneId = targetPaneId
+                self.sendFlockStatus(state: "recording", paneId: targetPaneId, message: "Recording voice…", timeoutSeconds: 600)
+            }
+
             self.waveformLevels = Array(repeating: 0, count: 64)
             self.showHUD(phase: .recording(startedAt: Date()))
 
@@ -338,7 +372,9 @@ final class AppController {
                         self.waveformLevels = levels
                     }
                 }
+                self.startLiveChunkLoop()
             } catch {
+                self.releaseFlockLock()
                 self.showHUD(phase: .error(
                     message: error.localizedDescription,
                     showMicrophoneSettings: false
@@ -350,50 +386,106 @@ final class AppController {
     func stopAndTranscribe() {
         guard case .recording = phase else { return }
 
-        let (samples, duration) = audioService.stopRecording()
+        chunkLoopTask?.cancel()
+        chunkLoopTask = nil
+
+        let (tailSamples, duration) = audioService.stopRecording()
         waveformLevels = Array(repeating: 0, count: 64)
 
-        guard samples.count > 1600 else {
+        let queuedTasks = pendingChunkTasks
+        let alreadyCompleted = completedChunkCount
+        let targetFlock = lockedFlockSession
+        let targetPaneId = lockedFlockPaneId
+        pendingChunkTasks = []
+        completedChunkCount = 0
+
+        if queuedTasks.isEmpty && tailSamples.count <= 1600 {
+            releaseFlockLock()
             hideHUD()
             return
         }
 
+        if targetFlock {
+            sendFlockStatus(state: "transcribing", paneId: targetPaneId, message: "Transcribing voice…", timeoutSeconds: 180)
+        }
+
         let variant = selectedModel.rawValue
-        showHUD(phase: .transcribing(progress: 0.08, statusText: "Analysing audio…"))
-        startSmoothProgressTicker()
+        let language = selectedLanguage.languageCode
+        let totalChunks = queuedTasks.count + (tailSamples.count > 1600 ? 1 : 0)
+        let initialProgress = totalChunks > 1 ? min(0.88, Double(alreadyCompleted) / Double(totalChunks)) : 0.05
+        let initialLabel = totalChunks > 1
+            ? "Finishing \(totalChunks - alreadyCompleted) of \(totalChunks) chunk\(totalChunks - alreadyCompleted == 1 ? "" : "s")…"
+            : "Analysing audio…"
+        showHUD(phase: .transcribing(progress: initialProgress, statusText: initialLabel))
 
         transcriptionTask?.cancel()
         transcriptionTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let text = try await self.whisperEngine.transcribe(
-                    samples: samples,
-                    variant: variant,
-                    onStatus: { [weak self] status in
-                        Task { @MainActor [weak self] in
-                            self?.modelStatus = status
-                        }
-                    },
-                    onProgress: { [weak self] progress, statusText in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.phase.isProcessing else { return }
-                            let current = self.currentProcessingProgress
-                            let next = max(current, progress)
-                            if case .downloading = self.modelStatus {
-                                self.phase = .downloadingModel(progress: next, statusText: statusText)
-                            } else {
-                                self.phase = .transcribing(progress: next, statusText: statusText)
-                            }
-                        }
+                var parts: [String] = []
+                for (index, chunkTask) in queuedTasks.enumerated() {
+                    try Task.checkCancellation()
+                    let chunkText = try await chunkTask.value
+                    if !chunkText.isEmpty {
+                        parts.append(chunkText)
                     }
-                )
+                    let doneCount = index + 1
+                    let frac = min(0.92, Double(doneCount) / Double(max(1, totalChunks)))
+                    self.phase = .transcribing(
+                        progress: max(self.currentProcessingProgress, frac),
+                        statusText: doneCount < totalChunks
+                            ? "Transcribing chunk \(doneCount + 1) of \(totalChunks)…"
+                            : "Finalising transcript…"
+                    )
+                }
 
-                self.progressAnimationTask?.cancel()
-                self.progressAnimationTask = nil
+                if tailSamples.count > 1600 {
+                    try Task.checkCancellation()
+                    let baseProgress = queuedTasks.isEmpty
+                        ? 0.0
+                        : Double(queuedTasks.count) / Double(max(1, totalChunks))
+                    let span = 1.0 - baseProgress
+
+                    let tailText: String
+                    do {
+                        tailText = try await self.whisperEngine.transcribe(
+                            samples: tailSamples,
+                            variant: variant,
+                            language: language,
+                            onStatus: { [weak self] status in
+                                Task { @MainActor [weak self] in
+                                    self?.modelStatus = status
+                                }
+                            },
+                            onProgress: { [weak self] progress, statusText in
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.phase.isProcessing else { return }
+                                    let scaled = baseProgress + progress * span
+                                    let next = max(self.currentProcessingProgress, scaled)
+                                    let label = queuedTasks.isEmpty
+                                        ? statusText
+                                        : (progress >= 0.96 ? "Finalising transcript…" : "Finishing final chunk…")
+                                    if case .downloading = self.modelStatus {
+                                        self.phase = .downloadingModel(progress: next, statusText: statusText)
+                                    } else {
+                                        self.phase = .transcribing(progress: next, statusText: label)
+                                    }
+                                }
+                            }
+                        )
+                    } catch WhisperEngineError.emptyAudio {
+                        tailText = ""
+                    }
+                    if !tailText.isEmpty {
+                        parts.append(tailText)
+                    }
+                }
 
                 guard !Task.isCancelled else { return }
+                let text = TranscriptTextCleaner.clean(parts.joined(separator: " "))
 
                 if text.isEmpty {
+                    self.releaseFlockLock()
                     self.hideHUD()
                     return
                 }
@@ -408,7 +500,26 @@ final class AppController {
                 var didAutoPaste = false
                 var needsAccessibility = false
 
-                if self.autoPasteEnabled {
+                if targetFlock {
+                    let control = self.flockControl
+                    let delivered = await Task.detached(priority: .userInitiated) {
+                        control.deliverDictation(
+                            text: text,
+                            paneId: targetPaneId,
+                            focus: true,
+                            singleLine: true,
+                            leadingSpace: false,
+                            settleMs: 180
+                        )
+                    }.value
+                    if delivered {
+                        self.lockedFlockSession = false
+                        self.lockedFlockPaneId = nil
+                        didAutoPaste = true
+                    } else {
+                        self.releaseFlockLock()
+                    }
+                } else if self.autoPasteEnabled {
                     let restoredFocus = self.restoreExternalFocusIfNeeded()
                     let settleDelay: Duration = restoredFocus ? .milliseconds(120) : .milliseconds(40)
                     let pasteResult = await self.autoPasteService.paste(
@@ -441,13 +552,13 @@ final class AppController {
                     self?.hideHUD()
                 }
             } catch WhisperEngineError.cancelled {
-                self.progressAnimationTask?.cancel()
+                self.releaseFlockLock()
                 self.hideHUD()
             } catch WhisperEngineError.emptyAudio {
-                self.progressAnimationTask?.cancel()
+                self.releaseFlockLock()
                 self.hideHUD()
             } catch {
-                self.progressAnimationTask?.cancel()
+                self.releaseFlockLock()
                 guard !Task.isCancelled else { return }
                 self.showHUD(phase: .error(
                     message: error.localizedDescription,
@@ -464,8 +575,8 @@ final class AppController {
         }
         dismissTask?.cancel()
         dismissTask = nil
-        progressAnimationTask?.cancel()
-        progressAnimationTask = nil
+        resetLiveChunks()
+        releaseFlockLock()
         transcriptionTask?.cancel()
         transcriptionTask = nil
         audioService.cancelRecording()
@@ -538,23 +649,74 @@ final class AppController {
         }
     }
 
-    private func startSmoothProgressTicker() {
-        progressAnimationTask?.cancel()
-        progressAnimationTask = Task { [weak self] in
+    private func startLiveChunkLoop() {
+        chunkLoopTask?.cancel()
+        chunkLoopTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(90))
-                guard let self, !Task.isCancelled else { return }
-                switch self.phase {
-                case .transcribing(let progress, let status):
-                    if progress < 0.88 {
-                        let step = max(0.015, (0.88 - progress) * 0.14)
-                        self.phase = .transcribing(progress: min(0.88, progress + step), statusText: status)
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !Task.isCancelled, self.phase.isRecording else { return }
+                guard let chunk = self.audioService.drainCompletedChunk() else { continue }
+                let variant = self.selectedModel.rawValue
+                let language = self.selectedLanguage.languageCode
+                let engine = self.whisperEngine
+                let previous = self.pendingChunkTasks.last
+                let task = Task<String, Error> { [weak self] in
+                    if let previous { _ = try? await previous.value }
+                    try Task.checkCancellation()
+                    let text: String
+                    do {
+                        text = try await engine.transcribe(
+                            samples: chunk,
+                            variant: variant,
+                            language: language,
+                            onStatus: { [weak self] status in
+                                Task { @MainActor [weak self] in
+                                    self?.modelStatus = status
+                                }
+                            },
+                            onProgress: { _, _ in }
+                        )
+                    } catch WhisperEngineError.emptyAudio {
+                        text = ""
                     }
-                default:
-                    break
+                    await MainActor.run { [weak self] in
+                        guard let self, self.phase.isRecording else { return }
+                        self.completedChunkCount += 1
+                    }
+                    return text
                 }
+                self.pendingChunkTasks.append(task)
             }
         }
+    }
+
+    private func resetLiveChunks() {
+        chunkLoopTask?.cancel()
+        chunkLoopTask = nil
+        for task in pendingChunkTasks {
+            task.cancel()
+        }
+        pendingChunkTasks.removeAll()
+        completedChunkCount = 0
+    }
+
+    private func sendFlockStatus(state: String, paneId: String?, message: String?, timeoutSeconds: Int) {
+        let control = flockControl
+        Task.detached(priority: .userInitiated) {
+            control.setDictationStatus(
+                state: state,
+                paneId: paneId,
+                message: message,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+    }
+
+    private func releaseFlockLock() {
+        guard lockedFlockSession else { return }
+        lockedFlockSession = false
+        lockedFlockPaneId = nil
+        sendFlockStatus(state: "idle", paneId: nil, message: nil, timeoutSeconds: 10)
     }
 
     private func showHUD(phase: OverlayPhase) {

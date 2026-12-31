@@ -80,6 +80,7 @@ public final class AudioCaptureService: @unchecked Sendable {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var capturedSamples: [Float] = []
+    private var drainedSampleCount: Int = 0
     private var meter: WaveformMeter
     private var recordingStartedAt: Date?
     private var isCapturing = false
@@ -139,6 +140,7 @@ public final class AudioCaptureService: @unchecked Sendable {
         lock.lock()
         capturedSamples.removeAll(keepingCapacity: true)
         capturedSamples.reserveCapacity(Int(Self.targetSampleRate) * 30)
+        drainedSampleCount = 0
         meter.reset()
         recordingStartedAt = Date()
         isCapturing = true
@@ -185,26 +187,80 @@ public final class AudioCaptureService: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Cuts and returns a completed leading chunk at the quietest pause in the trailing search window
+    /// while recording, so long utterances can be transcribed incrementally in the background.
+    /// Zero samples are dropped or duplicated across chunk boundaries.
+    public func drainCompletedChunk(
+        minSeconds: Double = 24,
+        targetSeconds: Double = 28,
+        searchWindowSeconds: Double = 5
+    ) -> [Float]? {
+        let minSamples = Int(Self.targetSampleRate * minSeconds)
+        let targetSamples = Int(Self.targetSampleRate * targetSeconds)
+        let searchSamples = Int(Self.targetSampleRate * searchWindowSeconds)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard isCapturing, capturedSamples.count >= targetSamples else { return nil }
+
+        let searchStart = max(minSamples, targetSamples - searchSamples)
+        let searchEnd = min(capturedSamples.count, targetSamples)
+        let cutIndex = Self.findQuietestCutIndex(in: capturedSamples, from: searchStart, to: searchEnd)
+        guard cutIndex > 0, cutIndex <= capturedSamples.count else { return nil }
+
+        let chunk = Array(capturedSamples[0..<cutIndex])
+        capturedSamples.removeFirst(cutIndex)
+        drainedSampleCount += cutIndex
+        return chunk
+    }
+
     public func stopRecording() -> (samples: [Float], durationSeconds: Double) {
         stopEngineOnly()
 
         lock.lock()
         let samples = capturedSamples
+        let totalSamples = drainedSampleCount + samples.count
         let duration: Double
-        if !samples.isEmpty {
-            duration = Double(samples.count) / Self.targetSampleRate
+        if totalSamples > 0 {
+            duration = Double(totalSamples) / Self.targetSampleRate
         } else if let started = recordingStartedAt {
             duration = Date().timeIntervalSince(started)
         } else {
             duration = 0
         }
         capturedSamples.removeAll(keepingCapacity: false)
+        drainedSampleCount = 0
         meter.reset()
         recordingStartedAt = nil
         isCapturing = false
         lock.unlock()
 
         return (samples, duration)
+    }
+
+    /// Finds the center of the lowest-energy 100 ms window in `[from, to)` so live chunking
+    /// splits cleanly during natural pauses rather than mid-word.
+    static func findQuietestCutIndex(in samples: [Float], from: Int, to: Int) -> Int {
+        let frameSize = 1600 // 100 ms @ 16 kHz
+        guard to - from > frameSize, from >= 0, to <= samples.count else {
+            return min(max(from, 0), samples.count)
+        }
+        var bestIndex = to
+        var bestEnergy = Float.greatestFiniteMagnitude
+        var start = from
+        while start + frameSize <= to {
+            var sumSq: Float = 0
+            for i in start..<(start + frameSize) {
+                let s = samples[i]
+                sumSq += s * s
+            }
+            if sumSq < bestEnergy {
+                bestEnergy = sumSq
+                bestIndex = start + (frameSize / 2)
+            }
+            start += frameSize / 2
+        }
+        return bestIndex
     }
 
     public func startContinuousCapture(
@@ -288,6 +344,7 @@ public final class AudioCaptureService: @unchecked Sendable {
 
         lock.lock()
         capturedSamples.removeAll(keepingCapacity: false)
+        drainedSampleCount = 0
         meter.reset()
         recordingStartedAt = nil
         isCapturing = false

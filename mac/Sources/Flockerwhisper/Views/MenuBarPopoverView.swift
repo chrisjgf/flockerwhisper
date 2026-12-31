@@ -323,6 +323,21 @@ struct MenuBarPopoverView: View {
                     }
                 }
 
+                Section("Language") {
+                    ForEach(WhisperLanguageOption.allCases) { option in
+                        Button {
+                            controller.selectLanguage(option)
+                        } label: {
+                            HStack {
+                                Text(option.displayName)
+                                if controller.selectedLanguage == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section("Control Mode Model (Fast)") {
                     ForEach(WhisperModelOption.fastControlOptions) { option in
                         Button {
